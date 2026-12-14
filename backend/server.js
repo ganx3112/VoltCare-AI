@@ -85,6 +85,43 @@ async function findVehicle({ reg_number, phone_number }) {
   return null;
 }
 
+/**
+ * Resolves a phone number directly if provided, or looks up `owner_phone` / `phone_number`
+ * from the Supabase `vehicles` table matching `reg_number` (trimmed, case-insensitive).
+ */
+async function resolvePhoneNumber(phone_number, reg_number) {
+  const trimmedPhone = String(phone_number || '').trim();
+  if (trimmedPhone) {
+    return trimmedPhone;
+  }
+
+  const cleanReg = normalizeRegNumber(reg_number);
+  if (!cleanReg) {
+    return '';
+  }
+
+  const { data, error } = await supabase
+    .from('vehicles')
+    .select('*')
+    .ilike('reg_number', cleanReg)
+    .maybeSingle();
+
+  if (error) {
+    throw createHttpError(500, 'Failed to resolve phone number from vehicles', error.message);
+  }
+
+  const resolved = data?.owner_phone || data?.phone_number || '';
+  return String(resolved).trim();
+}
+
+// Root status check
+app.get('/', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'VoltCare AI Backend',
+  });
+});
+
 // Health check
 app.get('/health', (req, res) => {
   res.json({
@@ -169,11 +206,13 @@ app.post(
       warranty_status,
     } = req.body || {};
 
-    if (!phone_number || !issue_summary) {
-      throw createHttpError(400, 'phone_number and issue_summary are required');
+    const resolvedPhone = await resolvePhoneNumber(phone_number, reg_number);
+
+    if (!resolvedPhone || !issue_summary) {
+      throw createHttpError(400, 'phone_number (or valid reg_number) and issue_summary are required');
     }
 
-    const normalizedPhone = kippsClient.normalizePhone(phone_number);
+    const normalizedPhone = kippsClient.normalizePhone(resolvedPhone);
     const vehicle = await findVehicle({ reg_number, phone_number: normalizedPhone });
 
     const effectiveReg = vehicle?.reg_number || normalizeRegNumber(reg_number) || null;
@@ -250,11 +289,13 @@ app.post(
       preferred_city,
     } = req.body || {};
 
-    if (!phone_number || !issue_summary) {
-      throw createHttpError(400, 'phone_number and issue_summary are required');
+    const resolvedPhone = await resolvePhoneNumber(phone_number, reg_number);
+
+    if (!resolvedPhone || !issue_summary) {
+      throw createHttpError(400, 'phone_number (or valid reg_number) and issue_summary are required');
     }
 
-    const normalizedPhone = kippsClient.normalizePhone(phone_number);
+    const normalizedPhone = kippsClient.normalizePhone(resolvedPhone);
     const vehicle = await findVehicle({ reg_number, phone_number: normalizedPhone });
 
     const effectiveReg = vehicle?.reg_number || normalizeRegNumber(reg_number);
@@ -397,17 +438,25 @@ app.post(
       urgency,
       trigger_reason,
       issue_summary,
+      reason,
       steps_already_tried,
       ai_handoff_summary,
       assigned_advisor,
     } = req.body || {};
 
-    const effectiveReason = trigger_reason || issue_summary;
-    if (!phone_number || !effectiveReason) {
-      throw createHttpError(400, 'phone_number and trigger_reason (or issue_summary) are required');
+    const resolvedPhone = await resolvePhoneNumber(phone_number, reg_number);
+    const effectiveReason = [trigger_reason, issue_summary, reason]
+      .map((val) => (typeof val === 'string' ? val.trim() : val))
+      .find(Boolean);
+
+    if (!resolvedPhone || !effectiveReason) {
+      throw createHttpError(
+        400,
+        'phone_number (or valid reg_number) and trigger_reason (or issue_summary / reason) are required'
+      );
     }
 
-    const normalizedPhone = kippsClient.normalizePhone(phone_number);
+    const normalizedPhone = kippsClient.normalizePhone(resolvedPhone);
     const vehicle = await findVehicle({ reg_number, phone_number: normalizedPhone });
 
     const effectiveReg = vehicle?.reg_number || normalizeRegNumber(reg_number) || null;
@@ -623,13 +672,14 @@ app.get(
   '/api/dashboard/chat/:phone',
   asyncHandler(async (req, res) => {
     const { phone } = req.params;
-    if (!phone) {
+    const normalizedPhone = kippsClient.normalizePhone(phone);
+    if (!normalizedPhone) {
       throw createHttpError(400, 'Phone parameter is required');
     }
 
     const conversation = await kippsClient.getWhatsAppConversation(phone);
     res.json({
-      phone_number: kippsClient.normalizePhone(phone),
+      phone_number: normalizedPhone,
       conversation,
     });
   })

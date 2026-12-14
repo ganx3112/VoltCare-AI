@@ -288,23 +288,129 @@ async function triggerCampaignWebhook(campaignUuid, payload = {}) {
 }
 
 /**
+ * Recursively extracts raw message entries from Kipps API responses,
+ * supporting arrays as well as nested `results`, `messages`, `data`, or `conversations` shapes.
+ */
+function collectRawMessages(node, seen = new Set()) {
+  if (node === null || node === undefined) return [];
+  if (typeof node === 'string') return [{ text: node }];
+  if (typeof node !== 'object') return [];
+  if (seen.has(node)) return [];
+  seen.add(node);
+
+  if (Array.isArray(node)) {
+    return node.flatMap((item) => collectRawMessages(item, seen));
+  }
+
+  if (Array.isArray(node.messages)) {
+    return collectRawMessages(node.messages, seen);
+  }
+  if (Array.isArray(node.chat_history)) {
+    return collectRawMessages(node.chat_history, seen);
+  }
+  if (Array.isArray(node.conversations)) {
+    return collectRawMessages(node.conversations, seen);
+  }
+  if (Array.isArray(node.results)) {
+    return collectRawMessages(node.results, seen);
+  }
+  if (node.data !== undefined && node.data !== null) {
+    return collectRawMessages(node.data, seen);
+  }
+  if (node.conversation !== undefined && node.conversation !== null) {
+    return collectRawMessages(node.conversation, seen);
+  }
+
+  if (
+    node.content !== undefined ||
+    node.text !== undefined ||
+    node.message !== undefined ||
+    node.body !== undefined
+  ) {
+    return [node];
+  }
+
+  return [];
+}
+
+/**
+ * Normalizes any Kipps WhatsApp conversation payload into a chronological array
+ * of `{ id, sender, text, timestamp }`.
+ */
+function normalizeWhatsAppMessages(rawData) {
+  const rawMessages = collectRawMessages(rawData);
+
+  const normalized = rawMessages
+    .map((m, idx) => {
+      const roleRaw = String(
+        m.sender || m.role || m.sender_type || m.direction || m.from || ''
+      )
+        .trim()
+        .toLowerCase();
+
+      const isAgent =
+        roleRaw.includes('assistant') ||
+        roleRaw.includes('bot') ||
+        roleRaw.includes('agent') ||
+        roleRaw.includes('outbound') ||
+        roleRaw === 'ai' ||
+        m.is_from_bot === true;
+
+      const rawText = m.text ?? m.content ?? m.message ?? m.body;
+      let text = '';
+      if (typeof rawText === 'string') {
+        text = rawText.trim();
+      } else if (rawText && typeof rawText === 'object') {
+        text = String(rawText.body || rawText.text || rawText.content || JSON.stringify(rawText)).trim();
+      } else if (rawText !== undefined && rawText !== null) {
+        text = String(rawText).trim();
+      }
+
+      const timestamp = m.timestamp || m.created_at || m.sent_at || m.updated_at || null;
+      const id = m.id ?? m.message_id ?? m.uuid ?? `msg-${idx}`;
+
+      return {
+        id,
+        sender: isAgent ? 'assistant' : 'user',
+        text,
+        timestamp,
+      };
+    })
+    .filter((msg) => msg.text.length > 0);
+
+  normalized.sort((a, b) => {
+    const ta = a.timestamp ? Date.parse(a.timestamp) : NaN;
+    const tb = b.timestamp ? Date.parse(b.timestamp) : NaN;
+    if (Number.isNaN(ta) && Number.isNaN(tb)) return 0;
+    if (Number.isNaN(ta)) return 1;
+    if (Number.isNaN(tb)) return -1;
+    return ta - tb;
+  });
+
+  return normalized;
+}
+
+/**
  * Fetches live WhatsApp conversation history by phone number from Kipps.
- * Tries stripped digits first (e.g. 918270657565), then falls back to +E.164 format.
+ * Strips `+`, spaces, and dashes (e.g. `918270657565`) before querying Kipps,
+ * with fallback to `+E.164` only if no messages are found.
  */
 async function getWhatsAppConversation(phoneNumber) {
   assertConfigured();
-  const digitsOnly = String(phoneNumber || '').replace(/\D/g, '');
+  const strippedPhone = String(phoneNumber || '')
+    .trim()
+    .replace(/[+\s()-]/g, '');
   const plusFormat = normalizePhone(phoneNumber);
 
-  if (!digitsOnly && !plusFormat) {
+  if (!strippedPhone && !plusFormat) {
     throw new Error('phoneNumber is required');
   }
 
   const queries = [];
-  if (digitsOnly) queries.push(digitsOnly);
-  if (plusFormat && plusFormat !== digitsOnly) queries.push(plusFormat);
+  if (strippedPhone) queries.push(strippedPhone);
+  if (plusFormat && plusFormat !== strippedPhone) queries.push(plusFormat);
 
-  let lastData = null;
+  let normalizedMessages = [];
 
   for (const searchQuery of queries) {
     const { data } = await kippsApi.get('/integrations/whatsapp-conversation-by-number/', {
@@ -316,22 +422,18 @@ async function getWhatsAppConversation(phoneNumber) {
       },
     });
 
-    const resultCount = Array.isArray(data?.results) ? data.results.length : 0;
-    const firstMsgCount = Array.isArray(data?.results?.[0]?.messages)
-      ? data.results[0].messages.length
-      : 0;
+    normalizedMessages = normalizeWhatsAppMessages(data);
 
     console.log(
-      `[KippsChat] search="${searchQuery}" keys=[${Object.keys(data || {}).join(', ')}] count=${data?.count ?? 0} results=${resultCount} messages=${firstMsgCount}`
+      `[KippsChat] search="${searchQuery}" keys=[${Object.keys(data || {}).join(', ')}] count=${data?.count ?? 0} normalized_messages=${normalizedMessages.length}`
     );
 
-    lastData = data;
-    if (resultCount > 0) {
-      return data;
+    if (normalizedMessages.length > 0) {
+      return normalizedMessages;
     }
   }
 
-  return lastData;
+  return normalizedMessages;
 }
 
 module.exports = {
@@ -343,5 +445,6 @@ module.exports = {
   getContactByPhone,
   upsertContact,
   triggerCampaignWebhook,
+  normalizeWhatsAppMessages,
   getWhatsAppConversation,
 };
