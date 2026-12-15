@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -6,11 +6,33 @@ import {
   Clock,
   Loader2,
   MessageSquare,
+  Phone,
   PhoneCall,
   RefreshCw,
+  Send,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import { fetchWhatsAppChat } from '../lib/api';
+
+const KIPPS_VOICEBOT_BASE_URL =
+  'https://app.kipps.ai/iframe-voice-bot/e2c35fa1-a5d5-42a1-9d50-63b9f09c06cf/call';
+
+function formatIstTime(ts) {
+  if (!ts) return '';
+  const raw = String(ts).trim();
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw);
+  const isNaiveIso = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(raw);
+  const normalized = !hasTz && isNaiveIso ? `${raw.replace(' ', 'T')}Z` : raw;
+  const date = new Date(normalized);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
 
 function extractMessages(conversationData) {
   if (!conversationData) return [];
@@ -75,7 +97,7 @@ function getStageDisplay(activeCase) {
   return 'Stage_New';
 }
 
-function StepperNode({ number, title, subtitle, state }) {
+function StepperNode({ number, title, subtitle, state, action }) {
   // state: 'done' | 'warning' | 'pending'
   const circleStyles =
     state === 'done'
@@ -102,6 +124,7 @@ function StepperNode({ number, title, subtitle, state }) {
           {title}
         </p>
         <p className="mt-0.5 text-[11px] text-[#71717A] truncate">{subtitle}</p>
+        {action}
       </div>
     </div>
   );
@@ -111,10 +134,19 @@ export default function CaseDossier({
   activeCase,
   onResolveEscalation,
   resolvingId,
+  onRunNextFollowup,
+  runningFollowupId,
 }) {
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [voiceNonce, setVoiceNonce] = useState(() => Date.now());
+
+  const openVoiceModal = () => {
+    setVoiceNonce(Date.now());
+    setVoiceModalOpen(true);
+  };
 
   const loadChat = async (phone, signal) => {
     if (!phone) {
@@ -138,6 +170,39 @@ export default function CaseDossier({
       }
     }
   };
+
+  useEffect(() => {
+    setVoiceModalOpen(false);
+  }, [activeCase?.key]);
+
+  useEffect(() => {
+    if (!voiceModalOpen) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setVoiceModalOpen(false);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [voiceModalOpen]);
+
+  const voiceIframeUrl = useMemo(() => {
+    if (!activeCase || !voiceModalOpen) return '';
+    const params = new URLSearchParams({
+      caller_id: `voltcare-${activeCase.id || voiceNonce}`,
+      phone_number: activeCase.phone_number || '+918270657565',
+      caller_name: activeCase.owner_name || 'Rider',
+      reg_number: activeCase.reg_number || '',
+      vehicle_model: activeCase.vehicle_model || '',
+    });
+    return `${KIPPS_VOICEBOT_BASE_URL}?${params.toString()}`;
+  }, [
+    voiceModalOpen,
+    voiceNonce,
+    activeCase?.id,
+    activeCase?.phone_number,
+    activeCase?.owner_name,
+    activeCase?.reg_number,
+    activeCase?.vehicle_model,
+  ]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -171,6 +236,9 @@ export default function CaseDossier({
   const f1Done = Boolean(activeCase.followup_1_sent);
   const f2Done = Boolean(activeCase.followup_2_sent);
   const voiceTriggered = Boolean(activeCase.voice_fallback_triggered);
+  const isRunningFollowup = Boolean(activeCase.id && runningFollowupId === activeCase.id);
+  const hasPendingFollowup = Boolean(activeCase.id && (!f1Done || !f2Done));
+  const isStep4Active = voiceTriggered || f2Done;
 
   return (
     <main className="flex-1 bg-[#F6F6F4] overflow-y-auto p-6 space-y-5">
@@ -215,6 +283,15 @@ export default function CaseDossier({
                 {activeCase.job_card_id}
               </span>
             )}
+
+            <button
+              type="button"
+              onClick={openVoiceModal}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#09090B] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition hover:bg-zinc-50"
+            >
+              <Phone className="h-3.5 w-3.5 text-zinc-700" />
+              Voice Callback
+            </button>
           </div>
         </div>
 
@@ -304,13 +381,30 @@ export default function CaseDossier({
 
       {/* Card 3: Kipps Autonomous Workflow Progress Bar */}
       <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-[#71717A]">
             Kipps Autonomous Workflow Progress
           </h2>
-          <span className="font-mono text-[11px] text-[#71717A]">
-            {activeCase.severity} Pipeline
-          </span>
+          <div className="flex items-center gap-2.5">
+            {hasPendingFollowup && onRunNextFollowup && (
+              <button
+                type="button"
+                disabled={isRunningFollowup}
+                onClick={() => onRunNextFollowup(activeCase)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#E4E4E7] bg-white px-2.5 py-1 text-[11px] font-medium text-[#09090B] transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {isRunningFollowup ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Send className="h-3 w-3 text-zinc-600" />
+                )}
+                {isRunningFollowup ? 'Running...' : 'Run Next Follow-up'}
+              </button>
+            )}
+            <span className="font-mono text-[11px] text-[#71717A]">
+              {activeCase.severity} Pipeline
+            </span>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 items-start">
@@ -364,6 +458,18 @@ export default function CaseDossier({
                 : 'Standby'
             }
             state={voiceTriggered ? 'warning' : f2Done ? 'done' : 'pending'}
+            action={
+              isStep4Active ? (
+                <button
+                  type="button"
+                  onClick={openVoiceModal}
+                  className="mt-1.5 inline-flex cursor-pointer items-center gap-1 rounded border border-[#E4E4E7] bg-zinc-50 px-2 py-0.5 text-[11px] font-medium text-[#09090B] transition hover:bg-zinc-100"
+                >
+                  <Phone className="h-2.5 w-2.5 text-zinc-700" />
+                  Launch Voice Callback
+                </button>
+              ) : null
+            }
           />
         </div>
       </section>
@@ -434,10 +540,7 @@ export default function CaseDossier({
                       </span>
                       {msg.timestamp && (
                         <span className="font-mono">
-                          {new Date(msg.timestamp).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
+                          {formatIstTime(msg.timestamp)}
                         </span>
                       )}
                     </div>
@@ -449,6 +552,74 @@ export default function CaseDossier({
           )}
         </div>
       </section>
+
+      {/* Kipps Voicebot Fallback Modal */}
+      {voiceModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[1px]"
+          onClick={() => setVoiceModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Kipps Voicebot Callback"
+            className="w-full max-w-[420px] rounded-xl border border-[#E4E4E7] bg-white shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-zinc-200 px-5 py-4">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Phone className="h-4 w-4 text-[#09090B] shrink-0" />
+                  <h3 className="text-sm font-semibold text-[#09090B] truncate">
+                    {activeCase.owner_name || 'Rider'}
+                  </h3>
+                  {activeCase.reg_number && (
+                    <span className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#09090B]">
+                      {activeCase.reg_number}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 font-mono text-xs text-[#71717A]">
+                  {activeCase.phone_number || '+918270657565'}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setVoiceModalOpen(false)}
+                aria-label="Close voice callback modal"
+                className="inline-flex cursor-pointer items-center justify-center rounded-md border border-zinc-200 bg-white p-1 text-zinc-500 transition hover:bg-zinc-50 hover:text-[#09090B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="bg-[#F6F6F4] p-4 flex justify-center">
+              <div className="w-full max-w-[360px] overflow-hidden rounded-lg border border-[#E4E4E7] bg-white">
+                <iframe
+                  title="Kipps Voicebot Callback"
+                  src={voiceIframeUrl}
+                  allow="microphone"
+                  className="block w-full h-[500px] border-0"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between border-t border-zinc-200 bg-white px-5 py-3">
+              <span className="text-[11px] text-[#71717A]">
+                Kipps Voicebot Fallback · {activeCase.vehicle_model || 'VoltCare EV'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setVoiceModalOpen(false)}
+                className="inline-flex cursor-pointer items-center rounded-lg bg-[#09090B] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

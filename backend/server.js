@@ -744,6 +744,141 @@ app.post(
   })
 );
 
+// 8. Execute Next Automated Follow-up Step (Followup_1_Sent -> Followup_2_Sent) & Sync to Kipps
+app.post(
+  '/api/dashboard/tickets/:id/run-followup',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    if (!id) {
+      throw createHttpError(400, 'Ticket id is required');
+    }
+
+    const { data: ticket, error: ticketErr } = await supabase
+      .from('tickets')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (ticketErr || !ticket) {
+      throw createHttpError(404, `Ticket ${id} not found`, ticketErr?.message);
+    }
+
+    if (ticket.followup_1_sent && ticket.followup_2_sent) {
+      return res.json({
+        success: true,
+        already_completed: true,
+        step_executed: null,
+        followup_tag: null,
+        ticket,
+        kipps_sync: null,
+      });
+    }
+
+    const isStep1 = !ticket.followup_1_sent;
+    const stepExecuted = isStep1 ? 1 : 2;
+    const followupTag = isStep1 ? 'Followup_1_Sent' : 'Followup_2_Sent';
+    const followupType = isStep1
+      ? ticket.severity === 'L2'
+        ? 'PRE_SERVICE_CHECKLIST'
+        : 'L1_HEALTH_CHECK'
+      : ticket.severity === 'L2'
+      ? 'PREVENTIVE_SERVICE_REMINDER'
+      : 'SATISFACTION_RATING';
+
+    const shouldTriggerVoiceFallback = !isStep1 && ticket.status !== 'CUSTOMER_REPLIED';
+
+    const updateFields = isStep1
+      ? {
+          followup_1_sent: true,
+          updated_at: new Date().toISOString(),
+        }
+      : {
+          followup_2_sent: true,
+          voice_fallback_triggered: shouldTriggerVoiceFallback,
+          updated_at: new Date().toISOString(),
+        };
+
+    const { data: updatedTicket, error: updateErr } = await supabase
+      .from('tickets')
+      .update(updateFields)
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (updateErr || !updatedTicket) {
+      throw createHttpError(500, 'Failed to update ticket follow-up status', updateErr?.message);
+    }
+
+    if (!isStep1) {
+      followupScheduler.clearFollowups(ticket.id);
+    }
+
+    const vehicle = await findVehicle({
+      reg_number: ticket.reg_number,
+      phone_number: ticket.phone_number,
+    });
+    const targetPhone = ticket.phone_number || vehicle?.owner_phone || vehicle?.phone_number || '';
+    const ownerName = vehicle?.owner_name || null;
+    const vehicleModel = vehicle?.vehicle_model || null;
+
+    let kippsSync = null;
+    if (targetPhone) {
+      const kippsResult = await kippsClient.upsertContact({
+        phone_number: targetPhone,
+        name: ownerName,
+        language: ticket.language || vehicle?.preferred_language,
+        customFields: {
+          ...(vehicleModel ? { vehicle_model: vehicleModel } : {}),
+          ...(ticket.reg_number ? { reg_number: ticket.reg_number } : {}),
+          followup_note: `${followupTag} (${followupType})`,
+        },
+        tags: [followupTag],
+      });
+      kippsSync = {
+        action: kippsResult.action,
+        contact_id: kippsResult.contact_id,
+        tag: followupTag,
+      };
+    }
+
+    const campaignUuid = isStep1
+      ? process.env.KIPPS_FOLLOWUP_CAMPAIGN_UUID
+      : process.env.KIPPS_VOICEBOT_CAMPAIGN_UUID || process.env.KIPPS_FOLLOWUP_CAMPAIGN_UUID;
+
+    let webhookResult = { skipped: true, reason: 'Campaign UUID is not configured' };
+    if (targetPhone && campaignUuid) {
+      try {
+        webhookResult = await kippsClient.triggerCampaignWebhook(campaignUuid, {
+          phone_number: targetPhone,
+          first_name: ownerName || undefined,
+          ticket_id: ticket.id,
+          reg_number: ticket.reg_number,
+          vehicle_model: vehicleModel || undefined,
+          severity: ticket.severity,
+          job_card_id: ticket.job_card_id || undefined,
+          followup_stage: stepExecuted,
+          followup_type: followupType,
+          ...(isStep1 ? {} : { voice_fallback_triggered: shouldTriggerVoiceFallback }),
+        });
+      } catch (webhookErr) {
+        console.error(`[ManualFollowup${stepExecuted}] Webhook error for ${ticket.id}:`, webhookErr.message);
+        webhookResult = { skipped: false, error: webhookErr.message };
+      }
+    }
+
+    res.json({
+      success: true,
+      already_completed: false,
+      step_executed: stepExecuted,
+      followup_tag: followupTag,
+      followup_type: followupType,
+      ticket: updatedTicket,
+      kipps_sync: kippsSync,
+      webhook: webhookResult,
+    });
+  })
+);
+
 // 404 fallback
 app.use((req, res) => {
   res.status(404).json({

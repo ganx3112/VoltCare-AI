@@ -30,3 +30,9 @@ export function resolveEscalation(id, assignedAdvisor = 'Senior EV Advisor') {
     body: JSON.stringify({ assigned_advisor: assignedAdvisor }),
   });
 }
+
+export function runNextFollowup(ticketId) {
+  return request(`/api/dashboard/tickets/${encodeURIComponent(ticketId)}/run-followup`, {
+    method: 'POST',
+  });
+}

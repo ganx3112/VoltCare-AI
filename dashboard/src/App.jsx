@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
-import { fetchDashboardOverview, resolveEscalation } from './lib/api';
+import { fetchDashboardOverview, resolveEscalation, runNextFollowup } from './lib/api';
 import { supabase } from './lib/supabase';
 import TopBar from './components/TopBar';
 import RiderQueue from './components/RiderQueue';
@@ -25,6 +25,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState('ALL');
   const [resolvingId, setResolvingId] = useState(null);
+  const [runningFollowupId, setRunningFollowupId] = useState(null);
   const [toast, setToast] = useState(null);
 
   const showToast = useCallback((message, type = 'success') => {
@@ -214,6 +215,39 @@ export default function App() {
     }
   };
 
+  const handleRunNextFollowup = async (ticket) => {
+    if (!ticket?.id) return;
+    setRunningFollowupId(ticket.id);
+    try {
+      const result = await runNextFollowup(ticket.id);
+      if (result?.ticket) {
+        setOverview((prev) => {
+          const exists = prev.recent_tickets.some((t) => t.id === result.ticket.id);
+          return {
+            ...prev,
+            recent_tickets: exists
+              ? prev.recent_tickets.map((t) =>
+                  t.id === result.ticket.id ? { ...t, ...result.ticket } : t
+                )
+              : [result.ticket, ...prev.recent_tickets],
+          };
+        });
+      }
+
+      if (result?.already_completed) {
+        showToast('All automated follow-up steps are already completed');
+      } else {
+        showToast(
+          `Follow-up #${result.step_executed} completed — ${result.followup_tag} synced to Kipps`
+        );
+      }
+    } catch (err) {
+      showToast(err.message || 'Failed to run next follow-up step', 'error');
+    } finally {
+      setRunningFollowupId(null);
+    }
+  };
+
   return (
     <div className="h-screen flex flex-col overflow-hidden bg-[#F6F6F4] text-[#09090B]">
       <TopBar
@@ -238,6 +272,8 @@ export default function App() {
           activeCase={activeCase}
           onResolveEscalation={handleResolveEscalation}
           resolvingId={resolvingId}
+          onRunNextFollowup={handleRunNextFollowup}
+          runningFollowupId={runningFollowupId}
         />
       </div>
 
